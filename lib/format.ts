@@ -22,17 +22,19 @@ const kazakhMonths = [
   "шілде", "тамыз", "қыркүйек", "қазан", "қараша", "желтоқсан",
 ];
 
+const dateFormat = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Almaty", day: "numeric", month: "numeric", year: "numeric",
+});
+const dateTimeFormat = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Almaty", day: "numeric", month: "numeric", year: "numeric",
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+
 export function formatDate(value: string | null | undefined, includeTime = false) {
   if (!value) return "—";
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return "—";
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Almaty",
-    day: "numeric",
-    month: "numeric",
-    year: "numeric",
-    ...(includeTime ? { hour: "2-digit", minute: "2-digit", hourCycle: "h23" as const } : {}),
-  }).formatToParts(parsed);
+  const parts = (includeTime ? dateTimeFormat : dateFormat).formatToParts(parsed);
   const valueOf = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
   const day = Number(valueOf("day"));
   const month = kazakhMonths[Number(valueOf("month")) - 1];

@@ -5,6 +5,7 @@ import { withRequestDatabase } from "@/db";
 import { renewPreviousSession } from "@/lib/auth";
 import { runArchiveRetention } from "@/lib/archive-retention";
 import { configureRuntimeEnv } from "@/lib/runtime-env";
+import { invalidateHomeData } from "@/db/home";
 
 interface AssetFetcher {
   fetch(request: Request): Promise<Response>;
@@ -62,6 +63,11 @@ const worker = {
       }
 
       const response = await handler.fetch(request, env, ctx);
+      const publishesHomeData = /^\/api\/(?:public-content|content\/(?:news|publications|projects)(?:\/[^/]+)?|events(?:\/[^/]+(?:\/(?:result|news))?)?|branches\/[^/]+)$/.test(url.pathname);
+      const published = response.ok || (response.status === 303 && new URL(response.headers.get("Location") ?? "/", request.url).searchParams.has("success"));
+      if (request.method !== "GET" && request.method !== "HEAD" && publishesHomeData && published) {
+        await invalidateHomeData();
+      }
       const headers = new Headers(response.headers);
       if (request.method === "GET" && response.ok && headers.get("Content-Type")?.includes("text/html") && !headers.has("Set-Cookie")) {
         // A failed upgrade can retry on the next page visit.
@@ -83,6 +89,7 @@ const worker = {
     await withRequestDatabase(async () => {
       configureRuntimeEnv(env as unknown as Record<string, unknown>);
       const result = await runArchiveRetention(new Date(controller.scheduledTime));
+      await invalidateHomeData();
       console.log(JSON.stringify({
         message: "archive retention completed",
         cron: controller.cron,
