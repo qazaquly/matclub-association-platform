@@ -1,6 +1,7 @@
 import { unstable_cache, revalidateTag } from "next/cache";
-import { getDb } from "@/db";
+import { Client } from "pg";
 import { ensureDatabase } from "@/db/bootstrap";
+import { runtimeEnv } from "@/lib/runtime-env";
 import { defaultPublicContent, displayedContentValue, type PublicContentValues } from "@/lib/public-content";
 
 const homeCacheTag = "public-home";
@@ -29,11 +30,8 @@ type HomeQueryResult = Omit<HomeData, "content"> & {
   contentRows: Array<{ key: string; value: string; updatedBy: string | null }>;
 };
 
-async function readHomeData(): Promise<HomeData> {
-  await ensureDatabase();
-  // One statement gives the homepage a consistent public snapshot and avoids
-  // compiling a separate Prisma query for every card, counter and selection.
-  const [row] = await getDb().$queryRaw<Array<{ data: HomeQueryResult }>>`
+// This fixed, read-only query does not need the Prisma query compiler on cache misses.
+const homeQuery = `
     WITH settings AS MATERIALIZED (
       SELECT key, value, updated_by AS "updatedBy" FROM public_content
     ), story_selection AS (
@@ -87,13 +85,24 @@ async function readHomeData(): Promise<HomeData> {
       'featured', (SELECT to_jsonb(selected_story) FROM selected_story LIMIT 1)
     ) AS data
   `;
-  const { contentRows, ...data } = row.data;
-  const content = defaultPublicContent();
-  for (const entry of contentRows) {
-    const key = entry.key as keyof PublicContentValues;
-    if (key in content) content[key] = displayedContentValue(key, entry);
+async function readHomeData(): Promise<HomeData> {
+  await ensureDatabase();
+  const connectionString = runtimeEnv("DATABASE_URL");
+  if (!connectionString) throw new Error("DATABASE_URL is required for the PostgreSQL connection.");
+  const client = new Client({ connectionString });
+  try {
+    await client.connect();
+    const { rows } = await client.query<{ data: HomeQueryResult }>(homeQuery);
+    const { contentRows, ...data } = rows[0].data;
+    const content = defaultPublicContent();
+    for (const entry of contentRows) {
+      const key = entry.key as keyof PublicContentValues;
+      if (key in content) content[key] = displayedContentValue(key, entry);
+    }
+    return { ...data, content };
+  } finally {
+    await client.end();
   }
-  return { ...data, content };
 }
 
 const cachedHomeData = unstable_cache(readHomeData, ["public-home-v1"], {

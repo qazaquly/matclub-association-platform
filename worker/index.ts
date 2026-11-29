@@ -6,6 +6,7 @@ import { renewPreviousSession } from "@/lib/auth";
 import { runArchiveRetention } from "@/lib/archive-retention";
 import { configureRuntimeEnv } from "@/lib/runtime-env";
 import { invalidateHomeData } from "@/db/home";
+import { readPublicHomeResponse, storePublicHomeResponse, invalidatePublicHomeResponses, type HomeCacheNamespace } from "./public-home-cache";
 
 interface AssetFetcher {
   fetch(request: Request): Promise<Response>;
@@ -20,6 +21,8 @@ interface Env {
   RESEND_API_KEY?: string;
   EMAIL_FROM?: string;
   APP_BASE_URL?: string;
+  VINEXT_KV_CACHE?: HomeCacheNamespace;
+  WORKER_VERSION?: { id: string };
   IMAGES: {
     input(stream: ReadableStream): {
       transform(options: Record<string, unknown>): {
@@ -47,9 +50,22 @@ interface ScheduledController {
 
 const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    if (["matclub.kz", "www.matclub.kz", "www.mathclub.kz"].includes(url.hostname)) {
+      url.protocol = "https:";
+      url.hostname = "mathclub.kz";
+      url.port = "";
+      return Response.redirect(url.href, 308);
+    }
+    if ((request.method === "GET" || request.method === "HEAD")
+      && /\.[a-zA-Z0-9]{1,16}$/.test(url.pathname)) {
+      const asset = await env.ASSETS.fetch(request);
+      if (asset.status !== 404) return asset;
+    }
     return withRequestDatabase(async () => {
       configureRuntimeEnv(env as unknown as Record<string, unknown>);
-      const url = new URL(request.url);
+      const cachedHome = await readPublicHomeResponse(request, env.VINEXT_KV_CACHE, env.WORKER_VERSION?.id);
+      if (cachedHome) return cachedHome;
 
       if (url.pathname === "/_vinext/image") {
         const allowedWidths = [...DEFAULT_DEVICE_SIZES, ...DEFAULT_IMAGE_SIZES];
@@ -67,6 +83,7 @@ const worker = {
       const published = response.ok || (response.status === 303 && new URL(response.headers.get("Location") ?? "/", request.url).searchParams.has("success"));
       if (request.method !== "GET" && request.method !== "HEAD" && publishesHomeData && published) {
         await invalidateHomeData();
+        await invalidatePublicHomeResponses(env.VINEXT_KV_CACHE, url.origin, env.WORKER_VERSION?.id);
       }
       const headers = new Headers(response.headers);
       if (request.method === "GET" && response.ok && headers.get("Content-Type")?.includes("text/html") && !headers.has("Set-Cookie")) {
@@ -82,7 +99,9 @@ const worker = {
       headers.set("X-Frame-Options", "DENY");
       headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
       headers.set("Cross-Origin-Opener-Policy", "same-origin");
-      return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+      const securedResponse = new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+      await storePublicHomeResponse(request, securedResponse, env.VINEXT_KV_CACHE, env.WORKER_VERSION?.id);
+      return securedResponse;
     });
   },
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
@@ -90,6 +109,7 @@ const worker = {
       configureRuntimeEnv(env as unknown as Record<string, unknown>);
       const result = await runArchiveRetention(new Date(controller.scheduledTime));
       await invalidateHomeData();
+      await invalidatePublicHomeResponses(env.VINEXT_KV_CACHE, env.APP_BASE_URL ?? "https://mathclub.kz", env.WORKER_VERSION?.id);
       console.log(JSON.stringify({
         message: "archive retention completed",
         cron: controller.cron,
