@@ -1,9 +1,6 @@
 /* eslint-disable @next/next/no-html-link-for-pages, @next/next/no-img-element -- Use native public navigation and locally served or uploaded photographs. */
 import { ArrowRight, ArrowUpRight, Instagram, LogIn } from "lucide-react";
-import { getPublicContentValues } from "@/db/queries";
-import { getHomeStory } from "@/db/home-feature";
-import { listHomeEvents } from "@/db/events";
-import { getHomeCatalog } from "@/db/public-cms";
+import { getHomeData } from "@/db/home";
 import { getCurrentUser } from "@/lib/auth";
 import { squareMaterial } from "@/lib/club-material";
 import { eventLocation, eventStatusLabel } from "@/lib/events";
@@ -74,18 +71,16 @@ function PhotoNews({ lead, briefs, recommended }: { lead: NewsCard; briefs: News
 }
 
 export default async function Home() {
-  const [content, catalog, events, featured, user] = await Promise.all([
-    getPublicContentValues(), getHomeCatalog(), listHomeEvents(), getHomeStory(), getCurrentUser(),
-  ]);
+  const [{ content, catalog, events, featured }, user] = await Promise.all([getHomeData(), getCurrentUser()]);
   const cabinet = Boolean(user && user.membershipStatus !== "registered_user");
   const slogan = content["home.hero.slogan"].match(/^(.+?[.!?])\s+(.+)$/u);
   const firstLine = slogan?.[1] ?? content["home.hero.slogan"];
   const secondLine = slogan?.[2];
   const projects: ResourceCard[] = catalog.projects.map(item => ({ href: "/projects/" + item.slug, title: item.title, summary: item.summary, label: "Бірлестік жобасы", image: media(item.coverMediaId) }));
-  const news: NewsCard[] = catalog.news.map(item => ({ href: "/news/" + item.slug, title: item.title, summary: item.lead, date: item.publishedAt!.toISOString(), image: media(item.coverMediaId) }));
+  const news: NewsCard[] = catalog.news.map(item => ({ href: "/news/" + item.slug, title: item.title, summary: item.lead, date: item.publishedAt, image: media(item.coverMediaId) }));
   const pinned: ResourceCard | undefined = featured ? { href: featured.href, title: featured.title, summary: featured.summary, label: featured.section, image: media(featured.coverMediaId) } : undefined;
   const projectCards = featured?.kind === "projects" && pinned ? [pinned, ...projects.filter(item => item.href !== pinned.href)].slice(0, 2) : projects;
-  const newsCards = featured?.kind === "news" && pinned ? [{ ...pinned, date: featured.publishedAt!.toISOString() }, ...news.filter(item => item.href !== pinned.href)].slice(0, 3) : news;
+  const newsCards = featured?.kind === "news" && pinned ? [{ ...pinned, date: featured.publishedAt }, ...news.filter(item => item.href !== pinned.href)].slice(0, 3) : news;
   const reading = featured?.kind === "publications" ? pinned : undefined;
   const resources: ResourceCard[] = [
     reading ?? { ...squareMaterial, image: "/home/sabaq.jpg", label: "Сабаққа арналған материал" },
@@ -116,7 +111,7 @@ export default async function Home() {
         <div className={styles.activities}><section id="events" aria-labelledby="events-title">
           <div className={styles.sectionHeading}><h2 id="events-title">Алдағы іс-шаралар</h2><SectionLink href={calendar}>Күнтізбе</SectionLink></div>
           <div className={styles.eventList}>{events.map(item => {
-            const date = item.startAt.toISOString();
+            const date = item.startAt;
             const [label, hour] = formatDate(date, true).split(", ");
             const [day, month] = label.split(" ");
             return <a className={styles.event} href={"/events/" + item.slug} key={item.id}>

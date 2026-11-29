@@ -944,6 +944,80 @@ test("production worker boots and the database-backed public site renders the co
   assert.equal(renderedRegions.length, membershipRegions.length);
 });
 
+test("the public homepage reuses its data without a database connection and keeps account state private", async () => {
+  const firstResponse = await builtWorkerRequest("/");
+  assert.equal(firstResponse.status, 200);
+  const firstHtml = await firstResponse.text();
+  assert.match(firstHtml, /href="\/login"/);
+  assert.doesNotMatch(firstHtml, /Жеке кабинетке өту/);
+
+  const originalUrl = appEnv.DATABASE_URL;
+  try {
+    appEnv.DATABASE_URL = "postgresql://postgres:postgres@127.0.0.1:1/unavailable?connect_timeout=1";
+    const cachedResponse = await builtWorkerRequest("/");
+    assert.equal(cachedResponse.status, 200, await cachedResponse.clone().text());
+    assert.match(await cachedResponse.text(), /Математика/);
+  } finally {
+    appEnv.DATABASE_URL = originalUrl;
+  }
+
+  const memberCookie = await login("member@example.test");
+  const memberResponse = await builtWorkerRequest("/", { headers: { cookie: memberCookie } });
+  assert.equal(memberResponse.status, 200);
+  assert.match(await memberResponse.text(), /Жеке кабинетке өту/);
+  const nextVisitor = await builtWorkerRequest("/");
+  assert.equal(nextVisitor.status, 200);
+  assert.doesNotMatch(await nextVisitor.text(), /Жеке кабинетке өту/);
+});
+
+test("homepage data preserves featured news, upcoming event order and unpublished-content privacy", async () => {
+  const client = new pg.Client({ connectionString: DATABASE_URL });
+  await client.connect();
+  const token = randomUUID();
+  const newsId = `home-news-${token}`;
+  const draftId = `home-draft-${token}`;
+  const eventId = `home-event-${token}`;
+  const laterEventId = `home-later-${token}`;
+  const selectedKeys = ["selection.home.story", "selection.home.event"];
+  const previous = (await client.query("SELECT key, value FROM public_content WHERE key = ANY($1)", [selectedKeys])).rows;
+  const soon = new Date(Date.now() + 5 * 60_000);
+  const later = new Date(Date.now() + 86_400_000);
+  try {
+    await client.query(`INSERT INTO news (id, slug, title, lead, body, status, published_at, created_by, updated_by, created_at, updated_at)
+      VALUES ($1,$1,$1,$1,$1,'PUBLISHED',CURRENT_TIMESTAMP AT TIME ZONE 'UTC','user-president','user-president',now(),now()),
+        ($2,$2,$2,$2,$2,'DRAFT',NULL,'user-president','user-president',now(),now())`, [newsId, draftId]);
+    for (const [id, start] of [[eventId, soon], [laterEventId, later]]) {
+      await client.query(`INSERT INTO events (id, slug, title, summary, description, start_at, end_at, event_scope,
+        event_format, audience, organizer, status, published_at, created_by, updated_by, created_at, updated_at)
+        VALUES ($1,$1,$1,$1,$1,$2,$3,'NATIONAL','OFFLINE','ALL','Бірлестік','PUBLISHED',
+          CURRENT_TIMESTAMP AT TIME ZONE 'UTC','user-president','user-president',now(),now())`,
+      [id, start.toISOString(), new Date(start.getTime() + 3_600_000).toISOString()]);
+    }
+    for (const [key, value] of [[selectedKeys[0], `news/${newsId}`], [selectedKeys[1], `events/${laterEventId}`]]) {
+      await client.query(`INSERT INTO public_content (key, section, value, value_type, created_at, updated_at)
+        VALUES ($1,'Басты бет',$2,'reference',now(),now()) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, [key, value]);
+    }
+    workerCache.clear();
+    const response = await builtWorkerRequest("/");
+    assert.equal(response.status, 200);
+    const html = visibleMarkup(await response.text());
+    assert.ok(html.includes(newsId));
+    assert.ok(!html.includes(draftId));
+    assert.ok(html.includes(eventId), "an event five minutes away stays upcoming in every database timezone");
+    assert.ok(html.indexOf(laterEventId) < html.indexOf(eventId), "the selected event comes first");
+  } finally {
+    await client.query("DELETE FROM public_content WHERE key = ANY($1)", [selectedKeys]);
+    for (const row of previous) {
+      await client.query(`INSERT INTO public_content (key, section, value, value_type, created_at, updated_at)
+        VALUES ($1,'Басты бет',$2,'reference',now(),now())`, [row.key, row.value]);
+    }
+    await client.query("UPDATE news SET status='ARCHIVED', archived_at=now() WHERE id = ANY($1)", [[newsId, draftId]]);
+    await client.query("UPDATE events SET status='ARCHIVED', archived_at=now() WHERE id = ANY($1)", [[eventId, laterEventId]]);
+    workerCache.clear();
+    await client.end();
+  }
+});
+
 test("registration, email correction, verification, recovery, join routing, and zero-document application preserve one identity", async () => {
   const firstEmail = `mistyped-${randomUUID()}@example.test`;
   const correctedEmail = `corrected-${randomUUID()}@example.test`;
