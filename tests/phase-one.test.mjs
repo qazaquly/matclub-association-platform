@@ -944,6 +944,26 @@ test("production worker boots and the database-backed public site renders the co
   assert.equal(renderedRegions.length, membershipRegions.length);
 });
 
+test("legacy and www domains redirect every path to mathclub.kz before database or asset work", async () => {
+  let assetReads = 0;
+  const env = { ...appEnv, DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:1/unavailable", ASSETS: {
+    fetch: async () => { assetReads++; return new Response("asset", { headers: { "content-type": "text/css" } }); },
+  } };
+  for (const host of ["matclub.kz", "www.matclub.kz", "www.mathclub.kz"]) {
+    for (const path of ["/", "/news/example?utm_source=legacy&view=full", "/_next/static/example.css"]) {
+      const response = await (await worker()).fetch(new Request(`https://${host}${path}`), env, executionContext);
+      assert.equal(response.status, 308);
+      assert.equal(response.headers.get("location"), `https://mathclub.kz${path}`);
+    }
+    const post = await (await worker()).fetch(new Request(`https://${host}/api/public-content`, { method: "POST", body: "draft" }), env, executionContext);
+    assert.equal(post.status, 308, "permanent redirects preserve form request methods");
+  }
+  assert.equal(assetReads, 0);
+  const asset = await (await worker()).fetch(new Request("https://mathclub.kz/_next/static/example.css"), env, executionContext);
+  assert.equal(await asset.text(), "asset");
+  assert.equal(assetReads, 1);
+});
+
 test("the public homepage reuses its data without a database connection and keeps account state private", async () => {
   const firstResponse = await builtWorkerRequest("/");
   assert.equal(firstResponse.status, 200);
@@ -956,6 +976,7 @@ test("the public homepage reuses its data without a database connection and keep
     appEnv.DATABASE_URL = "postgresql://postgres:postgres@127.0.0.1:1/unavailable?connect_timeout=1";
     const cachedResponse = await builtWorkerRequest("/");
     assert.equal(cachedResponse.status, 200, await cachedResponse.clone().text());
+    assert.equal(cachedResponse.headers.get("X-Mathclub-Home-Cache"), "HIT");
     assert.match(await cachedResponse.text(), /Математика/);
   } finally {
     appEnv.DATABASE_URL = originalUrl;
@@ -964,10 +985,43 @@ test("the public homepage reuses its data without a database connection and keep
   const memberCookie = await login("member@example.test");
   const memberResponse = await builtWorkerRequest("/", { headers: { cookie: memberCookie } });
   assert.equal(memberResponse.status, 200);
+  assert.equal(memberResponse.headers.get("X-Mathclub-Home-Cache"), null);
   assert.match(await memberResponse.text(), /Жеке кабинетке өту/);
   const nextVisitor = await builtWorkerRequest("/");
   assert.equal(nextVisitor.status, 200);
   assert.doesNotMatch(await nextVisitor.text(), /Жеке кабинетке өту/);
+  const flight = await builtWorkerRequest("/", { headers: { RSC: "1" } });
+  assert.equal(flight.headers.get("X-Mathclub-Home-Cache"), null);
+  assert.notEqual(await flight.text(), firstHtml, "component requests must not replay the cached HTML document");
+});
+
+test("publishing replaces the cached anonymous homepage immediately", async () => {
+  const cookie = await login("president@example.test");
+  const client = new pg.Client({ connectionString: DATABASE_URL });
+  await client.connect();
+  const rows = (await client.query("SELECT key, value FROM public_content ORDER BY key")).rows;
+  const original = rows.find(row => row.key === "home.hero.intro").value;
+  const changed = `${original} Кэш сынағы ${randomUUID()}.`;
+  try {
+    workerCache.clear();
+    assert.equal((await builtWorkerRequest("/")).status, 200);
+    assert.equal((await builtWorkerRequest("/")).headers.get("X-Mathclub-Home-Cache"), "HIT");
+    const response = await builtWorkerRequest("/api/public-content", {
+      method: "POST",
+      headers: { cookie, origin: "http://localhost", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams(rows.map(row => [row.key, row.key === "home.hero.intro" ? changed : row.value])),
+    });
+    assert.equal(response.status, 303);
+    assert.match(response.headers.get("location"), /success=published/);
+    const published = await builtWorkerRequest("/");
+    assert.equal(published.status, 200);
+    assert.ok((await published.text()).includes(changed));
+    assert.equal((await builtWorkerRequest("/")).headers.get("X-Mathclub-Home-Cache"), "HIT");
+  } finally {
+    await client.query("UPDATE public_content SET value = $1 WHERE key = 'home.hero.intro'", [original]);
+    workerCache.clear();
+    await client.end();
+  }
 });
 
 test("homepage data preserves featured news, upcoming event order and unpublished-content privacy", async () => {
