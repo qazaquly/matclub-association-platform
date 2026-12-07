@@ -1,6 +1,7 @@
 /** Cloudflare Worker entry point for the vinext-starter template. */
 import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } from "vinext/server/image-optimization";
 import handler from "vinext/server/app-router-entry";
+import { isHomeDocument, renderHomeDocument } from "./home-document";
 import { withRequestDatabase } from "@/db";
 import { renewPreviousSession } from "@/lib/auth";
 import { runArchiveRetention } from "@/lib/archive-retention";
@@ -78,7 +79,9 @@ const worker = {
         }, allowedWidths);
       }
 
-      const response = await handler.fetch(request, env, ctx);
+      const response = isHomeDocument(request)
+        ? await renderHomeDocument(request)
+        : await handler.fetch(request, env, ctx);
       const publishesHomeData = /^\/api\/(?:public-content|content\/(?:news|publications|projects)(?:\/[^/]+)?|events(?:\/[^/]+(?:\/(?:result|news))?)?|branches\/[^/]+)$/.test(url.pathname);
       const published = response.ok || (response.status === 303 && new URL(response.headers.get("Location") ?? "/", request.url).searchParams.has("success"));
       if (request.method !== "GET" && request.method !== "HEAD" && publishesHomeData && published) {
