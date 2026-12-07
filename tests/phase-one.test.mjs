@@ -995,6 +995,28 @@ test("the public homepage reuses its data without a database connection and keep
   assert.notEqual(await flight.text(), firstHtml, "component requests must not replay the cached HTML document");
 });
 
+test("lightweight home documents preserve the published layout, links and account state", async () => {
+  const native = await builtWorkerRequest("/?renderer=compare");
+  const original = await builtWorkerRequest("/?renderer=compare", { headers: { "x-nextjs-data": "1" } });
+  assert.equal(native.status, 200);
+  assert.equal(original.status, 200);
+  assert.equal(native.headers.get("X-Mathclub-Renderer"), "document");
+  const html = await native.text();
+  const reference = await original.text();
+  const body = value => visibleMarkup(value).split("<body")[1];
+  const links = value => [...body(value).matchAll(/<a\b[^>]*href="([^"]*)"/g)].map(match => match[1]);
+  const headings = value => [...body(value).matchAll(/<h[123]\b[^>]*>([\s\S]*?)<\/h[123]>/g)]
+    .map(match => match[1].replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim());
+  assert.deepEqual(links(html), links(reference));
+  assert.deepEqual(headings(html), headings(reference));
+  assert.doesNotMatch(html, /<script\b/i, "the link-only homepage needs no hydration scripts");
+  const css = html.match(/<style>([\s\S]*?)<\/style>/)?.[1];
+  assert.ok(css);
+  for (const match of html.matchAll(/class="([^"]*)"/g)) {
+    for (const name of match[1].split(" ")) assert.ok(css.includes("." + name), "missing CSS for " + name);
+  }
+});
+
 test("publishing replaces the cached anonymous homepage immediately", async () => {
   const cookie = await login("president@example.test");
   const client = new pg.Client({ connectionString: DATABASE_URL });

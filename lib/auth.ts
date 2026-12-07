@@ -1,62 +1,54 @@
 import { headers } from "next/headers";
 import { cache } from "react";
 import { ensureDatabase } from "@/db/bootstrap";
-import { getDb } from "@/db";
+import { queryDatabase } from "@/db";
 import { readCookie, sessionCredentialTag, upgradeSessionCookie, verifySessionToken } from "./security";
 import type { SessionPayload } from "./security";
-import type { AppUser, MembershipStatus, RoleSlug } from "./types";
+import type { AppUser } from "./types";
 
 async function getSessionUser({ userId, sessionId, issuedAt, credentialTag }: SessionPayload) {
   await ensureDatabase();
-  const database = getDb();
-  const user = await database.user.findFirst({
-    where: {
-      id: userId, status: "active", archivedAt: null,
-      auditLogs: { none: { targetEntity: "user", targetEntityId: userId, actionType: "auth.logout", sessionId } },
-    },
-    include: {
-      profile: true,
-      roleAssignments: {
-        where: { revokedAt: null },
-        include: { role: { include: { permissions: { include: { permission: true } } } } },
-        orderBy: [{ role: { accessLevel: "asc" } }, { role: { nameKk: "asc" } }],
-      },
-    },
-  });
-  if (!user?.profile || !user.passwordHash) return null;
+  const [user] = await queryDatabase<{ appUser: AppUser; passwordHash: string; passwordChanged: boolean }>(`
+    SELECT u.password_hash AS "passwordHash",
+      EXISTS (
+        SELECT 1 FROM audit_logs a WHERE a.target_entity = 'user' AND a.target_entity_id = u.id
+          AND a.action_type IN ('account.password_reset', 'production_bootstrap.password_set')
+          AND a.created_at >= $3::timestamp
+      ) AS "passwordChanged",
+      jsonb_build_object(
+        'id', u.id, 'email', u.email,
+        'emailVerifiedAt', to_char(u.email_verified_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+        'fullName', p.full_name, 'profileId', p.id,
+        'membershipStatus', p.membership_status, 'branchId', p.branch_id,
+        'sessionId', $2::text,
+        'roles', COALESCE((
+          SELECT jsonb_agg(jsonb_build_object(
+            'assignmentId', ur.id, 'slug', r.slug, 'nameKk', r.name_kk,
+            'accessLevel', r.access_level, 'scopeType', ur.scope_type, 'scopeId', ur.scope_id
+          ) ORDER BY r.access_level, r.name_kk)
+          FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+          WHERE ur.user_id = u.id AND ur.revoked_at IS NULL
+        ), '[]'::jsonb),
+        'permissions', COALESCE((
+          SELECT jsonb_agg(DISTINCT perm.slug)
+          FROM user_roles ur JOIN role_permissions rp ON rp.role_id = ur.role_id
+          JOIN permissions perm ON perm.id = rp.permission_id
+          WHERE ur.user_id = u.id AND ur.revoked_at IS NULL
+        ), '[]'::jsonb)
+      ) AS "appUser"
+    FROM users u JOIN person_profiles p ON p.user_id = u.id
+    WHERE u.id = $1 AND u.status = 'active' AND u.archived_at IS NULL AND u.password_hash IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM audit_logs a WHERE a.actor_user_id = u.id
+          AND a.target_entity = 'user' AND a.target_entity_id = u.id
+          AND a.action_type = 'auth.logout' AND a.session_id = $2
+      )
+    LIMIT 1
+  `, [userId, sessionId, new Date(issuedAt * 1000).toISOString()]);
+  if (!user) return null;
   if (credentialTag && credentialTag !== await sessionCredentialTag(user.passwordHash)) return null;
-  if (!credentialTag) {
-    const passwordChange = await database.auditLog.findFirst({
-      where: {
-        targetEntity: "user", targetEntityId: userId,
-        actionType: { in: ["account.password_reset", "production_bootstrap.password_set"] },
-        createdAt: { gte: new Date(issuedAt * 1000) },
-      },
-      select: { id: true },
-    });
-    if (passwordChange) return null;
-  }
-
-  const appUser: AppUser = {
-    id: user.id,
-    email: user.email,
-    emailVerifiedAt: user.emailVerifiedAt?.toISOString() ?? null,
-    fullName: user.profile.fullName,
-    profileId: user.profile.id,
-    membershipStatus: user.profile.membershipStatus as MembershipStatus,
-    branchId: user.profile.branchId,
-    roles: user.roleAssignments.map((assignment) => ({
-      assignmentId: assignment.id,
-      slug: assignment.role.slug as RoleSlug,
-      nameKk: assignment.role.nameKk,
-      accessLevel: assignment.role.accessLevel as "A" | "B" | "C" | "D",
-      scopeType: assignment.scopeType as "global" | "branch" | "department",
-      scopeId: assignment.scopeId,
-    })),
-    permissions: [...new Set(user.roleAssignments.flatMap((assignment) => assignment.role.permissions.map((entry) => entry.permission.slug)))],
-    sessionId,
-  };
-  return { appUser, passwordHash: user.passwordHash };
+  if (!credentialTag && user.passwordChanged) return null;
+  return { appUser: user.appUser, passwordHash: user.passwordHash };
 }
 
 export async function authenticateCookie(cookieHeader: string | null) {

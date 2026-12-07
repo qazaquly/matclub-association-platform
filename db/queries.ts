@@ -1,5 +1,5 @@
 import { ensureDatabase } from "./bootstrap";
-import { getDb } from "./index";
+import { getDb, queryDatabase } from "./index";
 import { Prisma } from "@/generated/prisma/client";
 import { branchScopeIds, departmentScopeIds, isFullAccess, isNationwideProfessionalAccess } from "@/lib/authorization";
 import type { AppUser } from "@/lib/types";
@@ -97,19 +97,17 @@ function date(value: Date | null) {
 
 export async function getDashboardMetrics(user: AppUser): Promise<DashboardMetrics> {
   await ensureDatabase();
-  const database = getDb();
   const branches = scopedBranchIds(user);
-  const profileWhere = { archivedAt: null, membershipStatus: { not: "rejected" }, ...(branches ? { branchId: { in: branches } } : {}) };
-  const applicationWhere = { archivedAt: null, ...(branches ? { branchId: { in: branches } } : {}) };
-  const [registeredUsers, applicants, awaitingReview, reserve, members, rejected] = await Promise.all([
-    database.personProfile.count({ where: { ...profileWhere, membershipStatus: "registered_user" } }),
-    database.personProfile.count({ where: { ...profileWhere, membershipStatus: "applicant" } }),
-    database.membershipApplication.count({ where: { ...applicationWhere, status: "awaiting_review" } }),
-    database.personProfile.count({ where: { ...profileWhere, membershipStatus: "reserve" } }),
-    database.personProfile.count({ where: { ...profileWhere, membershipStatus: "member" } }),
-    database.membershipApplication.count({ where: { ...applicationWhere, status: "rejected" } }),
-  ]);
-  return { registeredUsers, applicants, awaitingReview, reserve, members, rejected };
+  const [metrics] = await queryDatabase<DashboardMetrics>(`
+    SELECT
+      (SELECT count(*)::int FROM person_profiles WHERE archived_at IS NULL AND membership_status = 'registered_user' AND ($1::text[] IS NULL OR branch_id = ANY($1))) AS "registeredUsers",
+      (SELECT count(*)::int FROM person_profiles WHERE archived_at IS NULL AND membership_status = 'applicant' AND ($1::text[] IS NULL OR branch_id = ANY($1))) AS applicants,
+      (SELECT count(*)::int FROM membership_applications WHERE archived_at IS NULL AND status = 'awaiting_review' AND ($1::text[] IS NULL OR branch_id = ANY($1))) AS "awaitingReview",
+      (SELECT count(*)::int FROM person_profiles WHERE archived_at IS NULL AND membership_status = 'reserve' AND ($1::text[] IS NULL OR branch_id = ANY($1))) AS reserve,
+      (SELECT count(*)::int FROM person_profiles WHERE archived_at IS NULL AND membership_status = 'member' AND ($1::text[] IS NULL OR branch_id = ANY($1))) AS members,
+      (SELECT count(*)::int FROM membership_applications WHERE archived_at IS NULL AND status = 'rejected' AND ($1::text[] IS NULL OR branch_id = ANY($1))) AS rejected
+  `, [branches]);
+  return metrics;
 }
 
 function candidateSearch(query?: string): Prisma.PersonProfileWhereInput {
@@ -128,6 +126,22 @@ export async function listApplicationCandidates(
 ): Promise<ApplicationCandidateListRow[]> {
   await ensureDatabase();
   const branches = filteredBranchIds(user, filters.branchId);
+  if (!filters.query && !filters.membershipStatus && !filters.branchId && !filters.offset) {
+    return queryDatabase<ApplicationCandidateListRow>(`
+      SELECT p.id AS "personId", latest.id AS "applicationId", p.full_name AS "fullName", p.email,
+        p.city_district AS "cityDistrict", p.workplace, p.position, p.membership_status AS "membershipStatus",
+        to_char(COALESCE(latest.submitted_at, u.created_at, p.created_at), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "activityAt",
+        p.branch_id AS "branchId", b.name AS "branchName"
+      FROM person_profiles p LEFT JOIN users u ON u.id = p.user_id LEFT JOIN branches b ON b.id = p.branch_id
+      LEFT JOIN LATERAL (
+        SELECT id, submitted_at FROM membership_applications
+        WHERE person_id = p.id AND archived_at IS NULL ORDER BY submitted_at DESC LIMIT 1
+      ) latest ON true
+      WHERE p.archived_at IS NULL AND p.membership_status IN ('registered_user', 'applicant')
+        AND ($1::text[] IS NULL OR p.branch_id = ANY($1))
+      ORDER BY p.membership_status, p.updated_at DESC, p.id LIMIT $2
+    `, [branches, limit]);
+  }
   const profiles = await getDb().personProfile.findMany({
     where: {
       archivedAt: null,
@@ -573,29 +587,23 @@ export async function getOwnProfile(user: AppUser) {
 export async function listBranches(user?: AppUser) {
   await ensureDatabase();
   const scopedIds = user && !isFullAccess(user) ? branchScopeIds(user) : null;
-  const db = getDb();
-  const [branches, counts] = await Promise.all([
-    db.branch.findMany({
-      where: { archivedAt: null, ...(scopedIds ? { id: { in: scopedIds } } : {}) },
-      include: { directorProfile: { select: { fullName: true } } }, orderBy: { regionName: "asc" },
-    }),
-    db.personProfile.groupBy({
-      by: ["branchId", "membershipStatus"], where: { archivedAt: null, branchId: scopedIds ? { in: scopedIds } : { not: null },
-        membershipStatus: { in: ["member", "applicant", "reserve"] } }, _count: true,
-    }),
-  ]);
-  const totals = new Map(counts.map((row) => [row.branchId + "/" + row.membershipStatus, row._count]));
-  return branches.map((branch) => ({
-    id: branch.id,
-    name: branch.name,
-    regionCode: branch.regionCode,
-    regionName: branch.regionName,
-    status: branch.status,
-    directorName: branch.directorProfile?.fullName ?? null,
-    memberCount: totals.get(branch.id + "/member") ?? 0,
-    applicantCount: totals.get(branch.id + "/applicant") ?? 0,
-    reserveCount: totals.get(branch.id + "/reserve") ?? 0,
-  }));
+  return queryDatabase<{
+    id: string; name: string; regionCode: string; regionName: string; status: string;
+    directorName: string | null; memberCount: number; applicantCount: number; reserveCount: number;
+  }>(`
+    SELECT b.id, b.name, b.region_code AS "regionCode", b.region_name AS "regionName", b.status,
+      d.full_name AS "directorName", COALESCE(t.members, 0)::int AS "memberCount",
+      COALESCE(t.applicants, 0)::int AS "applicantCount", COALESCE(t.reserve, 0)::int AS "reserveCount"
+    FROM branches b LEFT JOIN person_profiles d ON d.id = b.director_profile_id
+    LEFT JOIN (
+      SELECT branch_id, count(*) FILTER (WHERE membership_status = 'member') AS members,
+        count(*) FILTER (WHERE membership_status = 'applicant') AS applicants,
+        count(*) FILTER (WHERE membership_status = 'reserve') AS reserve
+      FROM person_profiles WHERE archived_at IS NULL AND branch_id IS NOT NULL
+        AND ($1::text[] IS NULL OR branch_id = ANY($1)) GROUP BY branch_id
+    ) t ON t.branch_id = b.id
+    WHERE b.archived_at IS NULL AND ($1::text[] IS NULL OR b.id = ANY($1)) ORDER BY b.region_name
+  `, [scopedIds]);
 }
 
 export async function listDocumentRemovalRequests() {
@@ -714,6 +722,20 @@ export async function getProfessionalCategoryAdminData() {
 
 export async function listAuditLogs(limit = 80, filters: { q?: string; from?: Date; until?: Date; skip?: number } = {}) {
   await ensureDatabase();
+  if (!filters.q && !filters.from && !filters.until && !filters.skip) {
+    return queryDatabase<{
+      id: string; actionType: string; targetEntity: string; targetEntityId: string;
+      previousValue: string | null; newValue: string | null; reason: string | null;
+      ipAddress: string | null; sessionId: string | null; createdAt: string; actorName: string | null;
+    }>(`
+      SELECT a.id, a.action_type AS "actionType", a.target_entity AS "targetEntity",
+        a.target_entity_id AS "targetEntityId", a.previous_value AS "previousValue", a.new_value AS "newValue",
+        a.reason, a.ip_address AS "ipAddress", a.session_id AS "sessionId",
+        to_char(a.created_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt", p.full_name AS "actorName"
+      FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_user_id LEFT JOIN person_profiles p ON p.user_id = u.id
+      ORDER BY a.created_at DESC, a.id DESC LIMIT $1
+    `, [limit]);
+  }
   const logs = await getDb().auditLog.findMany({
     where: {
       createdAt: { gte: filters.from, lt: filters.until },

@@ -2,9 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@/generated/prisma/client";
 import { runtimeEnv } from "@/lib/runtime-env";
+import { Pool, type QueryResultRow } from "pg";
 
 interface DatabaseRequestContext {
   client?: PrismaClient;
+  sql?: Pool;
 }
 
 const globalForPrisma = globalThis as unknown as {
@@ -35,9 +37,23 @@ export async function withRequestDatabase<T>(callback: () => Promise<T>): Promis
     try {
       return await callback();
     } finally {
-      await requestContext.client?.$disconnect();
+      await Promise.all([requestContext.client?.$disconnect(), requestContext.sql?.end()]);
     }
   });
+}
+
+// Connections belong to the request; no socket or user result crosses Worker requests.
+// Fixed read queries avoid starting Prisma's query compiler on every page visit.
+export async function queryDatabase<T extends QueryResultRow>(text: string, values: unknown[] = []) {
+  const context = databaseContext.getStore();
+  const pool = context
+    ? context.sql ??= new Pool({ connectionString: connectionString(), max: 4 })
+    : new Pool({ connectionString: connectionString(), max: 4 });
+  try {
+    return (await pool.query<T>(text, values)).rows;
+  } finally {
+    if (!context) await pool.end();
+  }
 }
 
 export function getDb() {
