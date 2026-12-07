@@ -1,5 +1,6 @@
 import styles from "../app/home.module.css";
 import homeCss from "../app/home.module.css?inline";
+import globalCss from "../app/globals.css?inline";
 import { getHomeData } from "@/db/home";
 import { authenticateRequest } from "@/lib/auth";
 import { squareMaterial } from "@/lib/club-material";
@@ -61,7 +62,7 @@ export async function renderHomeDocument(request: Request) {
 <meta property="og:title" content="${title}"/><meta property="og:description" content="${description}"/><meta property="og:type" content="website"/><meta property="og:url" content="https://mathclub.kz/"/><meta property="og:locale" content="kk_KZ"/><meta property="og:image" content="https://mathclub.kz/og.png"/><meta property="og:image:width" content="1200"/><meta property="og:image:height" content="630"/><meta property="og:image:alt" content="${title}"/>
 <meta name="twitter:card" content="summary_large_image"/><meta name="twitter:title" content="${title}"/><meta name="twitter:description" content="${description}"/><meta name="twitter:image" content="https://mathclub.kz/og.png"/>
 <link rel="preload" href="/home/oi-sandyq.jpg" as="image" fetchpriority="high"/>
-<style>html{scroll-behavior:smooth}body{margin:0}img{max-width:100%}${homeCss}</style></head><body>
+<style>${globalCss}${homeCss}</style></head><body>
 <div class="${cls("home")}"><a class="${cls("skip")}" href="#main">Негізгі мазмұнға өту</a>
 <header class="${cls("top")}"><div class="${cls("wrap", "header")}"><a class="${cls("brand")}" href="/" aria-label="Mathclub.kz басты беті">${image("/home/logo.png", 44, 42)}<span><strong>Mathclub.kz</strong><small>Республикалық математиктер бірлестігі</small></span></a>
 <nav class="${cls("nav")}" aria-label="Негізгі бөлімдер"><a href="#events">Іс-шаралар</a><a href="${projectCards.length ? "#projects" : "/projects"}">Жобалар</a><a href="#news">Жаңалықтар</a><a href="/branches">Өңірлер</a></nav>

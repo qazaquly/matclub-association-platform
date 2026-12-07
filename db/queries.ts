@@ -767,61 +767,51 @@ export async function listAuditLogs(limit = 80, filters: { q?: string; from?: Da
   }));
 }
 
-export async function listUsersAndRoles() {
+interface AccessDirectory {
+  users: Array<{ id: string; personId: string; email: string; fullName: string; membershipStatus: string; branchId: string | null; branchName: string | null }>;
+  assignments: Array<{ id: string; userId: string; slug: string; nameKk: string; scopeType: string; scopeId: string | null }>;
+  roles: Array<{ id: string; slug: string; nameKk: string; accessLevel: string }>;
+  departments: Array<{ id: string; nameKk: string; unitType: string; parentId: string | null; parentName: string | null; description: string | null; sortOrder: number; activeChildCount: number; activeMemberCount: number; activeRoleCount: number }>;
+  departmentAssignments: Array<{ id: string; personId: string; departmentId: string; departmentName: string }>;
+}
+
+export async function listUsersAndRoles(): Promise<AccessDirectory> {
   await ensureDatabase();
-  const database = getDb();
-  const [userRows, assignmentRows, roleRows, departmentRows, departmentAssignmentRows] = await Promise.all([
-    database.user.findMany({ where: { archivedAt: null }, include: { profile: { include: { branch: true } } }, orderBy: { profile: { fullName: "asc" } } }),
-    database.userRole.findMany({ where: { revokedAt: null }, include: { role: true }, orderBy: { role: { nameKk: "asc" } } }),
-    database.role.findMany({ orderBy: [{ accessLevel: "asc" }, { nameKk: "asc" }] }),
-    database.department.findMany({
-      where: { archivedAt: null },
-      include: {
-        parent: { select: { id: true, nameKk: true } },
-        _count: {
-          select: {
-            children: { where: { archivedAt: null } },
-            assignments: { where: { endedAt: null } },
-          },
-        },
-      },
-      orderBy: [{ sortOrder: "asc" }, { nameKk: "asc" }],
-    }),
-    database.personDepartmentAssignment.findMany({
-      where: { endedAt: null },
-      include: { department: true },
-      orderBy: { assignedAt: "asc" },
-    }),
-  ]);
-  return {
-    users: userRows.filter((user) => user.profile).map((user) => ({ id: user.id, personId: user.profile!.id, email: user.email, fullName: user.profile!.fullName, membershipStatus: user.profile!.membershipStatus, branchId: user.profile!.branchId, branchName: user.profile!.branch?.name ?? null })),
-    assignments: assignmentRows.map((assignment) => ({ id: assignment.id, userId: assignment.userId, slug: assignment.role.slug, nameKk: assignment.role.nameKk, scopeType: assignment.scopeType, scopeId: assignment.scopeId })),
-    roles: roleRows.map((role) => ({ id: role.id, slug: role.slug, nameKk: role.nameKk, accessLevel: role.accessLevel })),
-    departments: departmentRows.map((department) => ({
-      id: department.id,
-      nameKk: department.nameKk,
-      unitType: department.unitType,
-      parentId: department.parentId,
-      parentName: department.parent?.nameKk ?? null,
-      description: department.description,
-      sortOrder: department.sortOrder,
-      activeChildCount: department._count.children,
-      activeMemberCount: department._count.assignments,
-      activeRoleCount: assignmentRows.filter((assignment) => assignment.scopeType === "department" && assignment.scopeId === department.id).length,
-    })),
-    departmentAssignments: departmentAssignmentRows.map((assignment) => ({
-      id: assignment.id,
-      personId: assignment.personId,
-      departmentId: assignment.departmentId,
-      departmentName: assignment.department.nameKk,
-    })),
-  };
+  const [row] = await queryDatabase<{ data: AccessDirectory }>(`
+    SELECT jsonb_build_object(
+      'users', (SELECT COALESCE(jsonb_agg(rows), '[]'::jsonb) FROM (
+        SELECT u.id, p.id AS "personId", u.email, p.full_name AS "fullName", p.membership_status AS "membershipStatus",
+          p.branch_id AS "branchId", b.name AS "branchName"
+        FROM users u JOIN person_profiles p ON p.user_id = u.id LEFT JOIN branches b ON b.id = p.branch_id
+        WHERE u.archived_at IS NULL ORDER BY p.full_name
+      ) rows),
+      'assignments', (SELECT COALESCE(jsonb_agg(rows), '[]'::jsonb) FROM (
+        SELECT ur.id, ur.user_id AS "userId", r.slug, r.name_kk AS "nameKk", ur.scope_type AS "scopeType", ur.scope_id AS "scopeId"
+        FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.revoked_at IS NULL ORDER BY r.name_kk
+      ) rows),
+      'roles', (SELECT COALESCE(jsonb_agg(rows), '[]'::jsonb) FROM (
+        SELECT id, slug, name_kk AS "nameKk", access_level AS "accessLevel" FROM roles ORDER BY access_level, name_kk
+      ) rows),
+      'departments', (SELECT COALESCE(jsonb_agg(rows), '[]'::jsonb) FROM (
+        SELECT d.id, d.name_kk AS "nameKk", d.unit_type AS "unitType", d.parent_id AS "parentId", p.name_kk AS "parentName", d.description, d.sort_order AS "sortOrder",
+          (SELECT count(*)::int FROM departments c WHERE c.parent_id = d.id AND c.archived_at IS NULL) AS "activeChildCount",
+          (SELECT count(*)::int FROM person_department_assignments a WHERE a.department_id = d.id AND a.ended_at IS NULL) AS "activeMemberCount",
+          (SELECT count(*)::int FROM user_roles ur WHERE ur.scope_type = 'department' AND ur.scope_id = d.id AND ur.revoked_at IS NULL) AS "activeRoleCount"
+        FROM departments d LEFT JOIN departments p ON p.id = d.parent_id WHERE d.archived_at IS NULL ORDER BY d.sort_order, d.name_kk
+      ) rows),
+      'departmentAssignments', (SELECT COALESCE(jsonb_agg(rows), '[]'::jsonb) FROM (
+        SELECT a.id, a.person_id AS "personId", a.department_id AS "departmentId", d.name_kk AS "departmentName"
+        FROM person_department_assignments a JOIN departments d ON d.id = a.department_id WHERE a.ended_at IS NULL ORDER BY a.assigned_at
+      ) rows)
+    ) AS data
+  `);
+  return row.data;
 }
 
 export async function getPublicContentValues(): Promise<PublicContentValues> {
   await ensureDatabase();
   const values = defaultPublicContent();
-  const rows = await getDb().publicContent.findMany({ select: { key: true, value: true, updatedBy: true } });
+  const rows = await queryDatabase<{ key: string; value: string; updatedBy: string | null }>('SELECT key, value, updated_by AS "updatedBy" FROM public_content');
   for (const row of rows) {
     const key = row.key as keyof PublicContentValues;
     if (key in values) values[key] = displayedContentValue(key, row);
